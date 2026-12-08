@@ -2,6 +2,8 @@
 
 You run unattended in GitHub Actions. Nobody will answer.
 
+Do all of this work yourself, sequentially, in this session. Do not spawn background agents or subagents, and do not end your turn while the gate failure remains unaddressed — the workflow checks immediately when you finish and nothing left running survives.
+
 The checkout is `ompweb-dev/oh-my-pi` on `oml`, with the upstream (`can1357/oh-my-pi`) release below merged and committed. Dependencies are installed and the release's native addon is in `packages/natives/native`; do not delete it.
 
 The sync's gate failed. `.github/scripts/sync-verify.sh` runs, from `.github/omp-build.sh`, `FORMAT_CMD` (generation and formatting), `BUILD_CMD` (natives, `bun check`, binary, smoke test) and `TEST_CMD`. The tail of its log is below.
