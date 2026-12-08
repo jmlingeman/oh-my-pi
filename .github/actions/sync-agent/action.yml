@@ -46,7 +46,7 @@ runs:
            prompt: Read ${{ steps.prompt.outputs.file }} and do what it says.
            claude_args: >-
               --model claude-haiku-5-5
-              --effort medium
+              --effort high
               --allowedTools Bash,Read,Edit,MultiEdit,Write,Glob,Grep
       - shell: bash
         env:
