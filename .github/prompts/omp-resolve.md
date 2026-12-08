@@ -2,6 +2,8 @@
 
 You run unattended in GitHub Actions. Nobody will answer.
 
+Resolve every conflict yourself, sequentially, in this session. Do not spawn background agents or subagents, and do not end your turn while any path is still unmerged or conflict markers remain — the workflow checks immediately when you finish and nothing left running survives.
+
 The checkout is `ompweb-dev/oh-my-pi` on `oml`, in the middle of `git merge --no-ff --no-commit <tag>`, where `<tag>` is the upstream (`can1357/oh-my-pi`) release below. Dependencies are installed and the release's native addon is in `packages/natives/native`; do not delete it.
 
 Resolve every unmerged path listed below so that oml keeps its carried behavior and takes the release's changes. Read both sides (`git diff`, `git log --oneline --merge -- <path>`, `git show <tag>:<path>`) before you choose.
