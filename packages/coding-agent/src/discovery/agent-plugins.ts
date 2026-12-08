@@ -223,10 +223,7 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 			};
 		}),
 	);
-	return {
-		items: results.flatMap(result => result.items),
-		warnings: results.flatMap(result => result.warnings ?? []),
-	};
+	return mergeLoadResults(results);
 }
 
 // =============================================================================
@@ -322,10 +319,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 			};
 		}),
 	);
-	return {
-		items: results.flatMap(result => result.items),
-		warnings: results.flatMap(result => result.warnings ?? []),
-	};
+	return mergeLoadResults(results);
 }
 
 // =============================================================================

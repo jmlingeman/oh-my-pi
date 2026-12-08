@@ -15,7 +15,9 @@ provider "antigravity-cli" {
 	// (orchestrators omitted: they drive agy's own subagents, which this
 	// transport replaces). Context windows are the `usage_update.size` agy
 	// reports after `session/set_config_option`; output caps are the
-	// `maxOutputTokens` agy sends upstream. Plan usage, so no token price.
+	// `maxOutputTokens` agy sends upstream. Plan quota covers the request;
+	// seeded at $0 so `pricing-peer` mirrors each model's API list price at
+	// build time.
 	seed api="antigravity-acp" base-url="https://antigravity.google" bundle="always" {
 		model "gemini-4-carbon" name="Gemini 4 Carbon" {
 			reasoning #true

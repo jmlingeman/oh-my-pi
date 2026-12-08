@@ -17,20 +17,15 @@ import {
 
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
 import { AGENT_KILL_LABEL, type InterruptReason } from "../session/messages";
-import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
-import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { StructuredSubagentOutput } from "../task/task-details";
+import { parseConfiguredThinkingLevel } from "../thinking/levels";
 
 import type { ToolSession } from "../tools";
 
-import { formatDuration, formatNumber } from "@oh-my-pi/pi-tui/render/render-utils";
-import type {
-	AgentActivitySnapshot,
-	CancelOutcome,
-	CoordinationDetails,
-	JobSnapshot,
-} from "@oh-my-pi/pi-tui/tools/wait";
+import { formatDuration, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
+import type { AgentActivitySnapshot, CancelOutcome, CoordinationDetails, JobSnapshot } from "../tools/details/wait";
 
-import { isWaitingPollDetails } from "@oh-my-pi/pi-tui/tools/wait";
+import { isWaitingPollDetails } from "../tools/details/wait";
 
 /**
  * Resolve a list of job ids to job records visible to the calling agent.
@@ -168,7 +163,7 @@ interface TrackedJobLike {
 	agentOutputPublished?: boolean;
 }
 
-export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobSnapshot[] {
+export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live = false): JobSnapshot[] {
 	const now = Date.now();
 	return jobs.map(j => {
 		const current = session.asyncJobManager?.getJob(j.id);
@@ -185,6 +180,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 		let cost: number | undefined;
 		let contextTokens: number | undefined;
 		let contextWindow: number | undefined;
+		let retry: JobSnapshot["retry"];
 		if (latest.type === "task") {
 			// A collided job id is suffixed (`Foo-2`) while its agent id stays `Foo`.
 			const progressRecord = agentProgress(latest.latestDetails, current?.agentId ?? latest.id);
@@ -217,6 +213,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 				cost = finiteNumber(progressRecord?.cost);
 				contextTokens = finiteNumber(progressRecord?.contextTokens);
 				contextWindow = finiteNumber(progressRecord?.contextWindow);
+				retry = retrySnapshot(progressRecord?.retryState, now);
 			}
 		}
 		const running = latest.status === "running";
@@ -228,6 +225,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 			label: latest.label,
 			...(latest.intent ? { intent: latest.intent } : {}),
 			durationMs: Math.max(0, (latest.endTime ?? now) - latest.startTime),
+			...(live && running ? { startedAtMs: latest.startTime } : {}),
 			...(latest.endTime !== undefined ? { settledAtMs: latest.endTime } : {}),
 			...(exitCode !== undefined ? { exitCode } : {}),
 			...(resolvedModel ? { resolvedModel } : {}),
@@ -240,6 +238,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 			...(cost !== undefined && running ? { cost } : {}),
 			...(contextTokens !== undefined && running ? { contextTokens } : {}),
 			...(contextWindow !== undefined && running ? { contextWindow } : {}),
+			...(retry && running ? { retry } : {}),
 			...(widget ? { widget } : {}),
 			...(!resultConsumed && latest.resultText ? { resultText: latest.resultText } : {}),
 			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
@@ -255,10 +254,28 @@ function finiteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+/** Snapshot the retry countdown without reporting a failure while recovery is in progress. */
+function retrySnapshot(state: unknown, now: number): JobSnapshot["retry"] {
+	if (!isRecord(state)) return undefined;
+	const attempt = finiteNumber(state.attempt);
+	const maxAttempts = finiteNumber(state.maxAttempts);
+	if (attempt === undefined || maxAttempts === undefined) return undefined;
+	const startedAtMs = finiteNumber(state.startedAtMs) ?? now;
+	const delayMs = finiteNumber(state.delayMs) ?? 0;
+	return {
+		attempt,
+		maxAttempts,
+		remainingMs: Math.max(0, startedAtMs + delayMs - now),
+	};
+}
+
 /**
  * Progress suffix for a running task row, e.g.
  * ` — 5h7m · 90 req · $18.40 · ctx 160K/1M · stage: implementing`, from the
  * fields {@link snapshotJobs} copies out of the task's latest progress record.
+ * A task in an automatic retry leads with it, so a row that is only
+ * re-sending a failed request does not read as work. Once the delay elapses,
+ * the row says the retry is due, not that the request has gone out.
  * Returns `""` for any other row and for a running task without progress
  * fields, so those rows keep their plain shape; duration alone never makes a
  * suffix. Pass `duration: false` where the row already shows the run time.
@@ -266,6 +283,14 @@ function finiteNumber(value: unknown): number | undefined {
 export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration: boolean }): string {
 	if (job.type !== "task" || job.status !== "running") return "";
 	const parts: string[] = [];
+	if (job.retry) {
+		const { attempt, maxAttempts, remainingMs } = job.retry;
+		parts.push(
+			remainingMs > 0
+				? `retrying ${attempt}/${maxAttempts} in ${formatDuration(remainingMs)}`
+				: `retry ${attempt}/${maxAttempts} due`,
+		);
+	}
 	if (job.requests !== undefined && job.requests > 0) parts.push(`${job.requests} req`);
 	if (job.cost !== undefined && job.cost > 0) parts.push(job.cost < 0.005 ? "<$0.01" : `$${job.cost.toFixed(2)}`);
 	if (job.contextTokens !== undefined && job.contextTokens > 0) {

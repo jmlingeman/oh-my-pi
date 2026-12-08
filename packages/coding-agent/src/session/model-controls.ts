@@ -14,26 +14,38 @@ import {
 import { isFireworksFastModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger } from "@oh-my-pi/pi-utils";
 import { classifyDifficulty } from "../auto-thinking/classifier";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
+	disabledProviderIds,
 	filterAvailableModelsByEnabledPatterns,
+	findScopedModelIndex,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	pickDefaultAvailableModel,
 	type ResolvedModelRoleValue,
+	resolveImplicitDefaultRole,
+	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
-import { buildServiceTierByFamily } from "../config/service-tier";
+import {
+	type FastServiceTier,
+	MODEL_SPEED_TIERS,
+	type ModelSpeed,
+	serviceTierSettingToTier,
+	supportedModelSpeeds,
+} from "../config/service-tier";
 import type { Settings } from "../config/settings";
-import { containsMagicKeyword } from "@oh-my-pi/pi-tui/prompt/magic-keywords";
+import { containsMagicKeyword } from "./magic-keywords";
+import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import type { MagicKeywordId } from "../modes/magic-keywords";
 import {
 	AUTO_THINKING,
 	assertModelSupportsEffortCeiling,
 	automaticThinkingLevel,
-	type ConfiguredThinkingLevel,
 	clampAutoThinkingEffort,
 	clampThinkingLevelToCeiling,
 	modelSupportsEffortCeiling,
@@ -42,37 +54,18 @@ import {
 	shouldDisableReasoning,
 	type ThinkingLevelCeiling,
 	toReasoningEffort,
-} from "@oh-my-pi/pi-tui/thinking";
+} from "../thinking/levels";
+import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
+import type { AgentKindModelChange } from "./agent-session-handle";
 import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycleResult } from "./agent-session-types";
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE, TEMPORARY_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
-import {
-	cfgDefaultThinkingLevel,
-	cfgProvidersFireworksTier,
-	cfgTierAnthropic,
-	cfgTierGoogle,
-	cfgTierOpenai,
-} from "./settings";
+import { cfgDefaultThinkingLevel, cfgProvidersFireworksTier, cfgTiers } from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
-
-/**
- * Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix:
- * Anthropic per-message `output_config`, or OpenAI `configuration_update` items (standard reasoning mode only).
- */
-function takesPerMessageEffort(model: Model): boolean {
-	const { compat } = model;
-	if (compat === undefined) return false;
-	if ("supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true) return true;
-	return (
-		"supportsConfigurationUpdate" in compat &&
-		compat.supportsConfigurationUpdate === true &&
-		model.reasoningMode !== "pro"
-	);
-}
 
 /**
  * Role-model cycle in `roleOrder` for a session running `currentModel` whose
@@ -89,12 +82,11 @@ export function resolveRoleModelCycle(
 	const matchPreferences = getModelMatchPreferences(settings);
 	const models: ResolvedRoleModel[] = [];
 	for (const role of roleOrder) {
-		const roleModelStr =
-			role === "default"
-				? (settings.getModelRole("default") ?? `${currentModel.provider}/${currentModel.id}`)
-				: settings.getModelRole(role);
-		if (!roleModelStr) continue;
-		const resolved = resolveModelRoleValue(roleModelStr, availableModels, { settings, matchPreferences });
+		const configuredRole = settings.getModelRole(role);
+		const resolved =
+			role === "default" && !configuredRole
+				? resolveImplicitDefaultRole(currentModel, availableModels, matchPreferences)
+				: resolveModelRoleValue(configuredRole, availableModels, { settings, matchPreferences });
 		if (!resolved.model) continue;
 		models.push({
 			role,
@@ -111,8 +103,12 @@ export function resolveRoleModelCycle(
 	// pointing at a model the session no longer runs; cycling from that
 	// stale slot lands on the wrong neighbor and reads as a skipped entry.
 	let currentIndex = lastRole ? models.findIndex(entry => entry.role === lastRole) : -1;
-	if (currentIndex !== -1 && !modelsAreEqual(models[currentIndex].model, currentModel)) currentIndex = -1;
-	if (currentIndex === -1) currentIndex = models.findIndex(entry => modelsAreEqual(entry.model, currentModel));
+	if (currentIndex !== -1 && !routedModelsAreEqual(models[currentIndex].model, currentModel)) {
+		currentIndex = -1;
+	}
+	if (currentIndex === -1) {
+		currentIndex = models.findIndex(entry => routedModelsAreEqual(entry.model, currentModel));
+	}
 	if (currentIndex === -1) currentIndex = 0;
 	return { models, currentIndex };
 }
@@ -143,6 +139,7 @@ export interface ModelControlsHost {
 	modelRegistry: ModelRegistry;
 	sessionManager: SessionManager;
 	providerSessionState: Map<string, ProviderSessionState>;
+	assertDispatchModel?: (model: Model) => void;
 	model(): Model | undefined;
 	sessionId(): string;
 	promptGeneration(): number;
@@ -169,6 +166,8 @@ export class ModelControls {
 	#autoThinking = false;
 	#autoResolvedLevel: Effort | undefined;
 	#serviceTierByFamily: ServiceTierByFamily;
+	/** Families whose latest turn ran without its tier because the serving account does not offer it. */
+	#withheldTierFamilies = new Set<ServiceTierFamily>();
 
 	constructor(
 		host: ModelControlsHost,
@@ -324,7 +323,7 @@ export class ModelControls {
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel);
-		this.#host.sessionManager.appendModelChange(`${targetModel.provider}/${targetModel.id}`, role);
+		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role);
 		if (options?.persist) {
 			this.#host.settings.setModelRole(
 				role,
@@ -355,7 +354,7 @@ export class ModelControls {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean; prewalk?: boolean },
+		options?: { ephemeral?: boolean; prewalk?: boolean; metadataResolved?: boolean },
 		selection: "explicit" | "automatic" = "explicit",
 		isCurrent?: () => boolean,
 	): Promise<boolean> {
@@ -364,7 +363,10 @@ export class ModelControls {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
-		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+		// A caller that loaded the metadata ahead of time (auto-prewalk, while its judge ran) skips the second probe.
+		const targetModel = options?.metadataResolved
+			? model
+			: await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
 		if (isCurrent?.() === false) return false;
 		this.#assertFitsEffortCeiling(targetModel);
 
@@ -373,10 +375,10 @@ export class ModelControls {
 		await this.#host.setModelWithProviderSessionReset(targetModel, selection);
 		// Identity, not object equality: the agent's resolver and metadata rebinds swap in refitted rows of the
 		// same model. Only a different model means another selection replaced this one during reconciliation.
-		const landed = modelsAreEqual(this.#model, targetModel);
+		const landed = routedModelsAreEqual(this.#model, targetModel);
 		if (landed) {
 			this.#host.sessionManager.appendModelChange(
-				`${targetModel.provider}/${targetModel.id}`,
+				formatModelStringWithRouting(targetModel),
 				options?.prewalk
 					? PREWALK_MODEL_CHANGE_ROLE
 					: options?.ephemeral
@@ -396,6 +398,40 @@ export class ModelControls {
 		}
 		await this.#host.syncAfterModelChange(previousEditMode);
 		return isCurrent?.() !== false && landed;
+	}
+
+	/** Select the first usable configured model for an authorized agent kind. */
+	async selectAgentModel(change: AgentKindModelChange, isCurrent: () => boolean): Promise<void> {
+		const { settings, modelRegistry, assertDispatchModel } = this.#host;
+		const offline = cfgOffline.get(settings);
+		const provider = this.#model?.provider;
+		const disabled = disabledProviderIds(settings);
+		const models = modelRegistry.getAvailable().filter(model => {
+			if (disabled.has(model.provider) || (offline && model.provider !== provider)) return false;
+			const ceiling = this.thinkingLevelCeilingFor(model);
+			return ceiling === undefined || modelSupportsEffortCeiling(model, ceiling);
+		});
+		const lookup = { getAvailable: () => models };
+		let refused: unknown;
+		for (const pattern of change.patterns) {
+			const selection = resolveModelOverride([pattern], lookup, settings);
+			if (!selection.model) continue;
+			try {
+				assertDispatchModel?.(selection.model);
+			} catch (error) {
+				refused ??= error;
+				continue;
+			}
+			const level =
+				change.thinkingLevel ??
+				(selection.explicitThinkingLevel ? selection.thinkingLevel : change.defaultThinkingLevel);
+			if (!(await this.setModelTemporary(selection.model, level, undefined, "explicit", isCurrent))) {
+				throw new Error("Agent model change was superseded.");
+			}
+			return;
+		}
+		if (refused) throw refused;
+		throw new Error(`Agent kind "${change.kind}" has no available model for this session.`);
 	}
 
 	/**
@@ -492,8 +528,7 @@ export class ModelControls {
 		const scopedModels = await this.#getScopedModelsWithApiKey();
 		if (scopedModels.length <= 1) return undefined;
 
-		const currentModel = this.#model;
-		let currentIndex = scopedModels.findIndex(sm => modelsAreEqual(sm.model, currentModel));
+		let currentIndex = findScopedModelIndex(scopedModels, this.#model);
 
 		if (currentIndex === -1) currentIndex = 0;
 		const len = scopedModels.length;
@@ -505,7 +540,7 @@ export class ModelControls {
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(next.model));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(next.model);
-		this.#host.sessionManager.appendModelChange(`${next.model.provider}/${next.model.id}`);
+		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(next.model));
 		this.#host.settings.getStorage()?.recordModelUsage(`${next.model.provider}/${next.model.id}`);
 
 		// Apply the scoped model's configured thinking level, preserving auto.
@@ -537,7 +572,7 @@ export class ModelControls {
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(nextModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(nextModel);
-		this.#host.sessionManager.appendModelChange(`${nextModel.provider}/${nextModel.id}`);
+		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(nextModel));
 		this.#host.settings.getStorage()?.recordModelUsage(`${nextModel.provider}/${nextModel.id}`);
 		// Re-apply the current thinking level (or auto) for the newly selected model
 		this.#reapplyThinkingLevel();
@@ -548,13 +583,53 @@ export class ModelControls {
 
 	/**
 	 * Get all available models with valid API keys, filtered by `enabledModels` when configured.
+	 * `roleLookup` resolves role aliases in the patterns (default: the current roles).
 	 * See {@link filterAvailableModelsByEnabledPatterns} for supported pattern forms and limitations.
 	 */
-	getAvailableModels(): Model[] {
+	getAvailableModels(roleLookup?: ModelRoleLookup): Model[] {
 		const all = this.#host.modelRegistry.getAvailable();
 		const patterns = cfgEnabledModels.get(this.#host.settings);
 		if (!patterns || patterns.length === 0) return all;
-		return filterAvailableModelsByEnabledPatterns(all, patterns, this.#host.settings);
+		return filterAvailableModelsByEnabledPatterns(all, patterns, this.#host.settings, roleLookup);
+	}
+
+	/**
+	 * Adopt a default model when the session has none: the configured `default`
+	 * role resolved within the `enabledModels` scope, else the first credentialed
+	 * available model — preferring `preferredProvider`'s models so a fresh sign-in
+	 * lands on the provider just authenticated rather than an ambient one (an
+	 * `amazon-bedrock`/`google-vertex` transport self-resolving stray credentials,
+	 * issue #9967). No-op when a model is already selected or nothing usable is
+	 * available. Applies session-only (never persists).
+	 */
+	async adoptDefaultModel(preferredProvider?: string): Promise<Model | undefined> {
+		if (this.#model) return undefined;
+		const candidates = this.getAvailableModels();
+		const role = resolveModelRoleValue(this.#host.settings.getModelRole("default"), candidates, {
+			settings: this.#host.settings,
+			matchPreferences: getModelMatchPreferences(this.#host.settings),
+		});
+		const preferred = preferredProvider
+			? candidates.filter(candidate => candidate.provider === preferredProvider)
+			: [];
+		const pool = preferred.length > 0 ? preferred : candidates;
+		const pick =
+			role.model ??
+			pickDefaultAvailableModel(
+				pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
+				provider => this.#host.modelRegistry.hasConcreteAuth(provider),
+			);
+		if (!pick) return undefined;
+		try {
+			await this.setModel(pick, "default");
+			if (role.model && role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
+				this.setThinkingLevel(role.thinkingLevel);
+			}
+			return pick;
+		} catch (error) {
+			logger.warn("Default model adoption failed after sign-in", { error: String(error) });
+			return undefined;
+		}
 	}
 
 	// =========================================================================
@@ -806,11 +881,9 @@ export class ModelControls {
 	}
 
 	/**
-	 * True when the currently selected model's family is set to a fast tier —
-	 * `priority`, or `ultrafast` on the OpenAI family — the `/fast` on/off state
-	 * for the active model. Returns false when no model is selected or the
-	 * model exposes no service-tier family (e.g. Fireworks, which has its own
-	 * Providers › Fireworks Tier toggle).
+	 * True when the active model's family has selected `priority` or `ultrafast`.
+	 * Returns false when there is no model or service-tier family, e.g. Fireworks
+	 * (which has its own Providers › Fireworks Tier toggle).
 	 *
 	 * For "is a fast tier actually applied to the next request?" use
 	 * {@link isFastModeActive} instead.
@@ -821,7 +894,7 @@ export class ModelControls {
 		return tier === "priority" || tier === "ultrafast";
 	}
 
-	/** True when the active model's OpenAI family is set to `ultrafast` (`/fast ultra`). */
+	/** True when the active model's OpenAI family is set to `ultrafast`. */
 	isUltrafastModeEnabled(): boolean {
 		const model = this.#model;
 		return (
@@ -840,30 +913,26 @@ export class ModelControls {
 	 */
 	isFastModeActive(): boolean {
 		const model = this.#model;
-		if (!model || !this.#realizesFastTier(model, this.#serviceTierByFamily)) return false;
+		if (!model || !this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
+		const family = serviceTierFamily(model);
+		if (family && this.#withheldTierFamilies.has(family)) return false;
 		return (
 			model.provider !== "anthropic" || !isAnthropicFastModeFallbackDisabled(this.#host.providerSessionState, model)
 		);
 	}
 
 	/**
-	 * Whether a fresh session started on `model` would realize a fast tier from
-	 * the configured `tier.*` settings, ignoring this session's `/fast` toggles.
-	 * Feeds the next launch's startup status prepaint.
+	 * The fast tier a fresh session on `model` would realize from `tier.*` settings,
+	 * ignoring live session toggles. Feeds the next launch's startup status prepaint.
 	 */
-	isFastModeConfiguredFor(model: Model): boolean {
-		const settings = this.#host.settings;
-		const tiers = buildServiceTierByFamily(
-			cfgTierOpenai.get(settings),
-			cfgTierAnthropic.get(settings),
-			cfgTierGoogle.get(settings),
-		);
-		return this.#realizesFastTier(model, tiers);
+	configuredFastTier(model: Model): FastServiceTier | undefined {
+		return this.#realizedFastTier(model, cfgTiers.get(this.#host.settings));
 	}
 
-	#realizesFastTier(model: Model, tiers: ServiceTierByFamily): boolean {
+	#realizedFastTier(model: Model, tiers: ServiceTierByFamily): FastServiceTier | undefined {
 		const tier = serviceTierForModel(this.#host.settings, model, tiers);
-		return tier === "ultrafast" ? shouldSendServiceTier(tier, model) : realizesPriorityServiceTier(tier, model);
+		if (tier === "ultrafast") return shouldSendServiceTier(tier, model) ? tier : undefined;
+		return realizesPriorityServiceTier(tier, model) ? "priority" : undefined;
 	}
 
 	/**
@@ -882,8 +951,34 @@ export class ModelControls {
 		return Object.keys(this.#serviceTierByFamily).length > 0 ? this.#serviceTierByFamily : null;
 	}
 
+	/**
+	 * Record whether the latest turn on `model` ran without its service tier
+	 * because the account that served it does not offer one. Returns whether
+	 * that is a change, so the session announces each transition once.
+	 */
+	noteServiceTierWithheld(model: Model, withheld: boolean): boolean {
+		const family = serviceTierFamily(model);
+		if (!family || this.#withheldTierFamilies.has(family) === withheld) return false;
+		if (withheld) this.#withheldTierFamilies.add(family);
+		else this.#withheldTierFamilies.delete(family);
+		return true;
+	}
+
+	/**
+	 * Forget the provider refusals recorded for `tier` on `model`, so turning a
+	 * fast tier on again probes every credential afresh instead of waiting out
+	 * a cooldown the user may have just fixed (usage credits enabled, plan
+	 * upgraded).
+	 */
+	#rearmServiceTier(model: Model, tier: ServiceTier): void {
+		void this.#host.modelRegistry.authStorage.limits.rearmServiceTier(model.provider, tier, model.id).catch(error => {
+			logger.debug("Service tier re-arm failed", { provider: model.provider, tier, error: String(error) });
+		});
+	}
+
 	/** Set one family's tier (or clear it with `undefined`); persists the change. */
 	setServiceTierFamily(family: ServiceTierFamily, tier: ServiceTier | undefined): void {
+		this.#withheldTierFamilies.delete(family);
 		if (this.#serviceTierByFamily[family] === tier) return;
 		const next: ServiceTierByFamily = { ...this.#serviceTierByFamily };
 		if (tier) next[family] = tier;
@@ -903,8 +998,8 @@ export class ModelControls {
 	}
 
 	/**
-	 * `/fast on|off` targets the family of the currently selected model: it sets
-	 * (or clears) that family's `priority` tier. `off` also clears `ultrafast`.
+	 * Sets the active model family's tier to `priority`, or clears its fast tier
+	 * (`priority` or `ultrafast`) when disabling.
 	 * Returns `false` when the model has no service-tier family, or when it is an
 	 * OpenAI-family model that cannot take `priority` (a Codex model whose
 	 * discovered tier list omits it), so callers can report that fast mode is
@@ -937,12 +1032,13 @@ export class ModelControls {
 		if (family === "anthropic" && this.#serviceTierByFamily.anthropic === "priority") {
 			clearAnthropicFastModeFallback(this.#host.providerSessionState);
 		}
+		this.#rearmServiceTier(model, "priority");
 		this.setServiceTierFamily(family, "priority");
 		return true;
 	}
 
 	/**
-	 * `/fast ultra` sets the OpenAI family to `ultrafast`. Enabling requires the
+	 * Sets the OpenAI family to `ultrafast`. Enabling requires the
 	 * active model to realize it (first-party OpenAI, or a Codex model whose
 	 * discovery advertises the tier); otherwise the tier is left unchanged and
 	 * `false` is returned. Disabling clears only an `ultrafast` selection.
@@ -957,7 +1053,22 @@ export class ModelControls {
 			this.#host.emitNotice("info", "The current model does not offer the Ultrafast service tier.", "priority");
 			return false;
 		}
+		this.#rearmServiceTier(model, "ultrafast");
 		this.setServiceTierFamily("openai", "ultrafast");
+		return true;
+	}
+
+	/**
+	 * Set the active model family's tier from a `:<speed>` suffix (`/model opus:fast`); `std` clears it.
+	 * Returns false, leaving tiers unchanged, when the model cannot run the speed.
+	 */
+	setModelSpeed(speed: ModelSpeed): boolean {
+		const model = this.#model;
+		const family = model ? serviceTierFamily(model) : undefined;
+		if (!model || !family || !supportedModelSpeeds(model).includes(speed)) return false;
+		if (speed === "fast") return this.setFastMode(true);
+		if (speed === "ultrafast") return this.setUltrafastMode(true);
+		this.setServiceTierFamily(family, serviceTierSettingToTier(MODEL_SPEED_TIERS[speed]));
 		return true;
 	}
 

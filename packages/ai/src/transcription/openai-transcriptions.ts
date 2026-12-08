@@ -37,7 +37,8 @@ function finiteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-function decodeUsage(model: Model<Api>, raw: unknown): { usage: Usage; seconds?: number } {
+/** Normalize provider-reported transcription usage; absent tokens/cost price through the catalog row. */
+export function decodeTranscriptionUsage(model: Model<Api>, raw: unknown): { usage: Usage; seconds?: number } {
 	const upstream = raw && typeof raw === "object" ? (raw as UpstreamUsage) : {};
 	const input = finiteNumber(upstream.input_tokens) ?? 0;
 	const output = finiteNumber(upstream.output_tokens) ?? 0;
@@ -58,7 +59,11 @@ function decodeUsage(model: Model<Api>, raw: unknown): { usage: Usage; seconds?:
 /** Upstream error bodies can be whole HTML pages (Cloudflare 403); only this much reaches the message. */
 const MAX_ERROR_DETAIL_LENGTH = 500;
 
-/** Map a non-2xx transcription response onto {@link TranscriptionApiError}; shared by every transcription transport. */
+/**
+ * Build a {@link TranscriptionApiError} from a non-2xx response. Decodes the
+ * OpenAI `{ error: { message, code | type } }` envelope, xAI's flat
+ * `{ code, error: "message" }` envelope, and the ChatGPT `{ detail }` envelope.
+ */
 export async function transcriptionResponseError(
 	response: Response,
 	model: Model<Api>,
@@ -78,6 +83,10 @@ export async function transcriptionResponseError(
 				if (typeof envelope.message === "string") detail = envelope.message;
 				if (typeof envelope.code === "string") code = envelope.code;
 				else if (typeof envelope.type === "string") code = envelope.type;
+			} else if (typeof error === "string") {
+				// xAI flat envelope: `{ "code": "...", "error": "message" }`.
+				detail = error;
+				if ("code" in parsed && typeof parsed.code === "string") code = parsed.code;
 			}
 		}
 	} catch {}
@@ -130,7 +139,7 @@ export async function transcribeOpenAI(
 			{ provider: model.provider, kind: "envelope" },
 		);
 	}
-	const decoded = decodeUsage(model, parsed.usage);
+	const decoded = decodeTranscriptionUsage(model, parsed.usage);
 	return {
 		text: parsed.text,
 		...(parsed.language !== undefined && { language: parsed.language }),

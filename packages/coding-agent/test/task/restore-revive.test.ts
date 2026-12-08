@@ -3,78 +3,33 @@
  * call is revived from disk, its cut-off call runs again, the agent answers, and the
  * parent receives the answer as the subagent's job.
  */
-import { afterEach, beforeEach, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { SubagentStopEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
 const AGENT_ID = "Restored";
 const MOCK_API_SOURCE = "test/restore-revive";
-const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
-
-let savedEnv: Record<string, string | undefined> = {};
-let root: string;
-let manager: AsyncJobManager;
-
-function restoreEnvValue(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-		delete Bun.env[key];
-		return;
-	}
-	process.env[key] = value;
-	Bun.env[key] = value;
-}
-
-beforeEach(async () => {
-	savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
-	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-restore-revive-"));
-	const home = path.join(root, "home");
-	await fs.mkdir(home, { recursive: true });
-	restoreEnvValue("HOME", home);
-	vi.spyOn(os, "homedir").mockReturnValue(home);
-	setAgentDir(path.join(home, ".omp", "agent"));
-	AgentRegistry.resetGlobalForTests();
-	AgentLifecycleManager.resetGlobalForTests();
-	registerMockApi(MOCK_API_SOURCE);
-	manager = new AsyncJobManager({ maxRunningJobs: 4 });
-	AsyncJobManager.setInstance(manager);
-});
-
-afterEach(async () => {
-	await AgentLifecycleManager.global().dispose();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	AsyncJobManager.setInstance(undefined);
-	await manager.dispose({ timeoutMs: 1_000 });
-	unregisterCustomApis(MOCK_API_SOURCE);
-	vi.restoreAllMocks();
-	for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
-	__resetDirsFromEnvForTests();
-	AgentStorage.close();
-	closeModelCache();
-	await removeWithRetries(root);
-});
+const workspace = useMockWorkspace("omp-restore-revive-", MOCK_API_SOURCE, { jobs: true });
 
 const SPAWN_MODEL = "mock-model";
+const BACKGROUND_RESULT = "background job finished";
+const OPERATOR_PROMPT = "operator asks for a status";
 const HANDOFF_MODEL = "mock-handoff";
 
 /** The mock carries no effort ladder; without one every configured effort clamps away. */
@@ -83,7 +38,8 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
 /**
  * Writes a main session whose subagent died inside its `read` call (no tool result, no
  * exit record), restores the session, and returns the answer the parent received with
- * the `read` results and efforts each model saw when the cut-off call ran again.
+ * the `read` results and efforts each model saw when the cut-off call ran again, and
+ * the id of every job the parent received once all settled.
  * `handoff` records a prewalk handoff to `high` effort before the cut-off call;
  * `fallback` follows that handoff with a retry fallback hop back to the spawn model.
  * `preparedExtensions` are the top-level session's extensions the revived child inherits.
@@ -96,11 +52,14 @@ async function restoreInterruptedChild(
 	const notes = path.join(cwd, "notes.txt");
 	await Bun.write(notes, "the answer is 42\n");
 
-	const main = SessionManager.create(cwd, path.join(root, "sessions"));
+	// The process that spawned the subagent recorded its activation before the crash.
+	setSystemTime(new Date("2026-10-09T00:00:00Z"));
+	const main = SessionManager.create(cwd, workspace.join("sessions"));
+	recordSessionActivation(main);
+	setSystemTime();
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	const mainFile = main.getSessionFile();
 	if (!mainFile) throw new Error("Expected a persisted session file");
-	await main.close();
 	const child = await SessionManager.open(
 		path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`),
 		undefined,
@@ -114,7 +73,7 @@ async function restoreInterruptedChild(
 	child.appendSessionInit({
 		systemPrompt: ["test"],
 		task: "report what notes.txt says",
-		tools: ["read"],
+		tools: options.yields ? ["read", "yield"] : ["read"],
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
 	});
@@ -143,6 +102,10 @@ async function restoreInterruptedChild(
 		timestamp: Date.now(),
 	});
 	await child.close();
+	recordSessionActivation(main);
+	await main.ensureOnDisk();
+	await main.close();
+	const active = await SessionManager.open(mainFile);
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -156,10 +119,38 @@ async function restoreInterruptedChild(
 				reasoning: true,
 				handler: (context, streamOptions) => {
 					const last = context.messages.at(-1);
+					if (last?.role === "toolResult" && last.toolName === "yield") return { content: ["done"] };
+					if (options.pause) {
+						const seen = JSON.stringify(last);
+						for (const [cue, data] of [
+							[BACKGROUND_RESULT, "final answer"],
+							[OPERATOR_PROMPT, "status for the operator"],
+						]) {
+							if (seen.includes(cue))
+								return { content: [{ type: "toolCall", name: "yield", arguments: { data } }] };
+						}
+						if (last?.role === "toolResult" && last.toolName === "read") {
+							workspace.manager.register(
+								options.backgroundKind ?? "eval",
+								"background",
+								() => background.promise,
+								{
+									id: "background",
+									ownerId: AGENT_ID,
+								},
+							);
+							queueMicrotask(paused.resolve);
+							return { content: ["waiting on a background job"] };
+						}
+					}
 					if (last?.role !== "toolResult" || last.toolName !== "read") return { content: ["label"] };
 					readResults[id]!.push(JSON.stringify(last.content));
 					readEfforts[id]!.push(streamOptions?.reasoning);
-					return { content: [`restored: 42 (${id})`] };
+					const answer = `restored: 42 (${id})`;
+					if (options.yields) {
+						return { content: [{ type: "toolCall", name: "yield", arguments: { data: answer } }] };
+					}
+					return { content: [answer] };
 				},
 			}),
 			{ thinking },
@@ -167,13 +158,8 @@ async function restoreInterruptedChild(
 	);
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...mocks, ...catalogAvailable(kind)]);
-	const settings = Settings.isolated({
-		"task.agentIdleTtlMs": 0,
-		"compaction.enabled": false,
-		"retry.enabled": false,
+	const settings = quietWorkerSettings({
 		"todo.enabled": false,
-		"todo.reminders": false,
-		"advisor.enabled": false,
 		modelRoles: { default: `mock/${SPAWN_MODEL}` },
 		defaultThinkingLevel: Effort.Medium,
 	});
@@ -196,7 +182,9 @@ async function restoreInterruptedChild(
 		() => 0,
 	);
 	const delivered = Promise.withResolvers<string>();
-	manager.registerDeliverySink(MAIN_AGENT_ID, (_jobId, text) => {
+	const deliveredIds: string[] = [];
+	workspace.manager.registerDeliverySink(MAIN_AGENT_ID, (jobId, text) => {
+		deliveredIds.push(jobId);
 		delivered.resolve(text);
 	});
 
@@ -205,6 +193,7 @@ async function restoreInterruptedChild(
 		expect(outcome.subagents).toEqual([AGENT_ID]);
 		return { delivered: await delivered.promise, readResults, readEfforts, mainFile };
 	} finally {
+		await active.close();
 		authStorage.close();
 	}
 }

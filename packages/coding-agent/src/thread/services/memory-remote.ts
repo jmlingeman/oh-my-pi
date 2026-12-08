@@ -3,36 +3,8 @@
  * worker reads its parent through these, so retains, recalls, bank confirmations, and
  * Mnemopi writes land in main's live client, bank set, and SQLite banks.
  */
-import type { RecallResult } from "@oh-my-pi/pi-mnemopi";
 import type { HindsightBankSet } from "../../hindsight/bank";
-import type {
-	BankProfileResponse,
-	CreateBankOptions,
-	CreateMentalModelOptions,
-	CreateMentalModelResponse,
-	DocumentResponse,
-	GetMentalModelOptions,
-	HindsightClientApi,
-	ListDocumentsOptions,
-	ListDocumentsResponse,
-	ListMemoriesOptions,
-	ListMemoriesResponse,
-	ListMentalModelsOptions,
-	MemoryItemInput,
-	MentalModelHistoryEntry,
-	MentalModelListResponse,
-	MentalModelSummary,
-	RecallOptions,
-	RecallResponse,
-	ReflectOptions,
-	ReflectResponse,
-	RefreshMentalModelResponse,
-	RetainBatchOptions,
-	RetainOptions,
-	RetainResponse,
-	UpdateDocumentOptions,
-} from "../../hindsight/client";
-import type { HindsightConfig } from "../../hindsight/config";
+import type { HindsightClientApi } from "../../hindsight/client";
 import type { HindsightSessionStateApi } from "../../hindsight/state";
 import type { MnemopiBackendConfig } from "../../mnemopi/config";
 import type {
@@ -57,110 +29,42 @@ import type {
 } from "./memory-protocol";
 
 /** Main's Hindsight client, as seen from a worker; every request runs on main. */
-export class RemoteHindsightClient implements HindsightClientApi {
-	readonly #remote: RemoteObject<HindsightClientProtocol>;
-
-	constructor(remote: RemoteObject<HindsightClientProtocol>) {
-		this.#remote = remote;
-	}
-
-	retain(bankId: string, content: string, options?: RetainOptions): Promise<RetainResponse> {
-		return this.#remote.call("retain", bankId, content, options);
-	}
-
-	retainBatch(bankId: string, items: MemoryItemInput[], options?: RetainBatchOptions): Promise<RetainResponse> {
-		return this.#remote.call("retainBatch", bankId, items, options);
-	}
-
-	recall(bankId: string, query: string, options?: RecallOptions): Promise<RecallResponse> {
-		return this.#remote.call("recall", bankId, query, options);
-	}
-
-	reflect(bankId: string, query: string, options?: ReflectOptions): Promise<ReflectResponse> {
-		return this.#remote.call("reflect", bankId, query, options);
-	}
-
-	createBank(bankId: string, options?: CreateBankOptions): Promise<BankProfileResponse> {
-		return this.#remote.call("createBank", bankId, options);
-	}
-
-	listMemories(bankId: string, options?: ListMemoriesOptions): Promise<ListMemoriesResponse> {
-		return this.#remote.call("listMemories", bankId, options);
-	}
-
-	listDocuments(bankId: string, options?: ListDocumentsOptions): Promise<ListDocumentsResponse> {
-		return this.#remote.call("listDocuments", bankId, options);
-	}
-
-	getDocument(bankId: string, documentId: string): Promise<DocumentResponse | null> {
-		return this.#remote.call("getDocument", bankId, documentId);
-	}
-
-	updateDocument(bankId: string, documentId: string, options: UpdateDocumentOptions): Promise<DocumentResponse> {
-		return this.#remote.call("updateDocument", bankId, documentId, options);
-	}
-
-	deleteDocument(bankId: string, documentId: string): Promise<boolean> {
-		return this.#remote.call("deleteDocument", bankId, documentId);
-	}
-
-	listMentalModels(bankId: string, options?: ListMentalModelsOptions): Promise<MentalModelListResponse> {
-		return this.#remote.call("listMentalModels", bankId, options);
-	}
-
-	getMentalModel(
-		bankId: string,
-		mentalModelId: string,
-		options?: GetMentalModelOptions,
-	): Promise<MentalModelSummary | null> {
-		return this.#remote.call("getMentalModel", bankId, mentalModelId, options);
-	}
-
-	createMentalModel(
-		bankId: string,
-		name: string,
-		sourceQuery: string,
-		options?: CreateMentalModelOptions,
-	): Promise<CreateMentalModelResponse> {
-		return this.#remote.call("createMentalModel", bankId, name, sourceQuery, options);
-	}
-
-	refreshMentalModel(bankId: string, mentalModelId: string): Promise<RefreshMentalModelResponse> {
-		return this.#remote.call("refreshMentalModel", bankId, mentalModelId);
-	}
-
-	deleteMentalModel(bankId: string, mentalModelId: string): Promise<boolean> {
-		return this.#remote.call("deleteMentalModel", bankId, mentalModelId);
-	}
-
-	getMentalModelHistory(bankId: string, mentalModelId: string): Promise<MentalModelHistoryEntry[]> {
-		return this.#remote.call("getMentalModelHistory", bankId, mentalModelId);
-	}
-}
+export class RemoteHindsightClient
+	extends remoteClass<HindsightClientProtocol>()({
+		retain: "call",
+		retainBatch: "call",
+		recall: "call",
+		reflect: "call",
+		createBank: "call",
+		listMemories: "call",
+		listDocuments: "call",
+		getDocument: "call",
+		updateDocument: "call",
+		deleteDocument: "call",
+		listMentalModels: "call",
+		getMentalModel: "call",
+		createMentalModel: "call",
+		refreshMentalModel: "call",
+		deleteMentalModel: "call",
+		getMentalModelHistory: "call",
+	})
+	implements HindsightClientApi {}
 
 /** Main's confirmed-bank set of one parent state; each operation runs synchronously on main's `Set`. */
-export class RemoteHindsightBankSet implements HindsightBankSet {
+export class RemoteHindsightBankSet
+	extends remoteClass<HindsightSessionStateProtocol>()({ size: "get", has: "callSync", delete: "callSync" }, "banks.")
+	implements HindsightBankSet
+{
 	readonly #remote: RemoteObject<HindsightSessionStateProtocol>;
 
 	constructor(remote: RemoteObject<HindsightSessionStateProtocol>) {
+		super(remote);
 		this.#remote = remote;
-	}
-
-	get size(): number {
-		return this.#remote.callSync("banks.size");
-	}
-
-	has(bankId: string): boolean {
-		return this.#remote.callSync("banks.has", bankId);
 	}
 
 	add(bankId: string): this {
 		this.#remote.callSync("banks.add", bankId);
 		return this;
-	}
-
-	delete(bankId: string): boolean {
-		return this.#remote.callSync("banks.delete", bankId);
 	}
 
 	[Symbol.iterator](): Iterator<string> {
@@ -169,45 +73,24 @@ export class RemoteHindsightBankSet implements HindsightBankSet {
 }
 
 /** A main-thread parent Hindsight state, as seen from a worker; fields read main's current values. */
-export class RemoteHindsightSessionState implements HindsightSessionStateApi {
-	readonly #remote: RemoteObject<HindsightSessionStateProtocol>;
+export class RemoteHindsightSessionState
+	extends remoteClass<HindsightSessionStateProtocol>()({
+		client: "get",
+		bankId: "get",
+		retainTags: "get",
+		recallTags: "get",
+		recallTagsMatch: "get",
+		config: "get",
+		lastRecallSnippet: "get",
+		mentalModelsSnippet: "get",
+	})
+	implements HindsightSessionStateApi
+{
 	readonly banksSet: RemoteHindsightBankSet;
 
 	constructor(remote: RemoteObject<HindsightSessionStateProtocol>) {
-		this.#remote = remote;
+		super(remote);
 		this.banksSet = new RemoteHindsightBankSet(remote);
-	}
-
-	get client(): HindsightClientApi {
-		return this.#remote.callSync("client");
-	}
-
-	get bankId(): string {
-		return this.#remote.callSync("bankId");
-	}
-
-	get retainTags(): string[] | undefined {
-		return this.#remote.callSync("retainTags");
-	}
-
-	get recallTags(): string[] | undefined {
-		return this.#remote.callSync("recallTags");
-	}
-
-	get recallTagsMatch(): "any" | "all" | "any_strict" | "all_strict" | undefined {
-		return this.#remote.callSync("recallTagsMatch");
-	}
-
-	get config(): HindsightConfig {
-		return this.#remote.callSync("config");
-	}
-
-	get lastRecallSnippet(): string | undefined {
-		return this.#remote.callSync("lastRecallSnippet");
-	}
-
-	get mentalModelsSnippet(): string | undefined {
-		return this.#remote.callSync("mentalModelsSnippet");
 	}
 }
 

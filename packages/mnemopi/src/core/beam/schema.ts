@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { initializeSqliteSchema } from "@oh-my-pi/pi-utils";
 
 type PragmaTableInfoRow = {
 	name: string;
@@ -19,13 +20,6 @@ function runAll(db: Database, statements: readonly string[]): void {
 	for (const statement of statements) {
 		db.run(statement);
 	}
-}
-
-// INSERT and trigger DDL start a write even when the row or trigger is already current, which a read-only open rejects.
-function seedEmbeddingGeneration(db: Database): void {
-	const existing = db.query("SELECT 1 FROM memory_embedding_generation WHERE id = 1").get();
-	if (existing !== null) return;
-	db.run("INSERT OR IGNORE INTO memory_embedding_generation (id, gen) VALUES (1, 0)");
 }
 
 // Compare tokens case-insensitively and without formatting, but retain quoted literal bytes exactly.
@@ -108,7 +102,33 @@ function ensureTrigger(db: Database, name: string, createSql: string): void {
 	})();
 }
 
+// INSERT and trigger DDL start a write even when the row or trigger is already current, which a read-only open rejects.
+function seedEmbeddingGeneration(db: Database): void {
+	const existing = db.query("SELECT 1 FROM memory_embedding_generation WHERE id = 1").get();
+	if (existing !== null) return;
+	db.run("INSERT OR IGNORE INTO memory_embedding_generation (id, gen) VALUES (1, 0)");
+}
+
+/**
+ * Installs trigger `name` from `sql` (`CREATE TRIGGER name ...`, without `IF NOT EXISTS`), replacing an
+ * older definition. SQLite stores that exact text, so a current trigger is only read: an unconditional
+ * `DROP TRIGGER` + `CREATE` would take the write lock on every open.
+ */
+function replaceTrigger(db: Database, name: string, sql: string): void {
+	const stored = db
+		.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+		.get(name);
+	if (stored?.sql === sql) return;
+	if (stored) db.run(`DROP TRIGGER ${name}`);
+	db.run(sql);
+}
+
+/** Creates and migrates a bank's BEAM tables; a current bank is only read (`initializeSqliteSchema`). */
 export function initBeam(db: Database): void {
+	initializeSqliteSchema(db, () => applyBeamSchema(db));
+}
+
+function applyBeamSchema(db: Database): void {
 	db.run(`
 		CREATE TABLE IF NOT EXISTS working_memory (
 			id TEXT PRIMARY KEY,
@@ -252,22 +272,22 @@ export function initBeam(db: Database): void {
 	);
 	ensureTrigger(
 		db,
-		"wm_ai",
-		`CREATE TRIGGER IF NOT EXISTS wm_ai AFTER INSERT ON working_memory BEGIN
-			INSERT INTO fts_working(id, content) VALUES (new.id, COALESCE(new.embed_text, new.content));
-		END`,
-	);
-	ensureTrigger(
-		db,
 		"wm_ad",
 		`CREATE TRIGGER IF NOT EXISTS wm_ad AFTER DELETE ON working_memory BEGIN
 			DELETE FROM fts_working WHERE id = old.id;
 		END`,
 	);
-	ensureTrigger(
+	replaceTrigger(
+		db,
+		"wm_ai",
+		`CREATE TRIGGER wm_ai AFTER INSERT ON working_memory BEGIN
+			INSERT INTO fts_working(id, content) VALUES (new.id, COALESCE(new.embed_text, new.content));
+		END`,
+	);
+	replaceTrigger(
 		db,
 		"wm_au",
-		`CREATE TRIGGER IF NOT EXISTS wm_au AFTER UPDATE OF content, embed_text ON working_memory BEGIN
+		`CREATE TRIGGER wm_au AFTER UPDATE OF content, embed_text ON working_memory BEGIN
 			DELETE FROM fts_working WHERE id = old.id;
 			INSERT INTO fts_working(id, content) VALUES (new.id, COALESCE(new.embed_text, new.content));
 		END`,
@@ -384,6 +404,17 @@ export function initBeam(db: Database): void {
 			embedding_json TEXT NOT NULL,
 			model TEXT,
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		)
+	`);
+	// Texts the embedding provider refused under a model (see `recordRefusedEmbeddings`), so a store
+	// open does not re-send them. Keyed to the text's digest: an edit or another model retries it.
+	// `reconcileEmbeddingModel` drops the rows of other models and of memories no longer live.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS embedding_refusals (
+			memory_id TEXT NOT NULL,
+			model TEXT NOT NULL,
+			content_digest TEXT NOT NULL,
+			PRIMARY KEY (memory_id, model)
 		)
 	`);
 

@@ -16,7 +16,11 @@ import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import { setFeedModelBadgeEnabled } from "@oh-my-pi/pi-tui/render/render-utils";
+import { getThinkingLevelMetadata, parseEffort, type ThinkingLevelCeiling } from "../thinking/levels";
+import { compileModelPatterns, matchModelPattern } from "../utils/model-patterns";
+import { setFeedModelBadgeEnabled } from "../utils/render-utils";
 
+const EMPTY_EFFORT_RECORD: Record<string, string> = {};
 const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, ServiceTierInheritSettingValue> = {};
 const EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES: Record<string, AgentCompactionThresholdOverride> = {};
 const EMPTY_AGENT_ACCOUNT_POOLS: Record<string, OAuthAccountPools> = {};
@@ -92,7 +96,7 @@ export const cfgWorktreeClone = register({
 		group: "Isolation",
 		label: "Clone Checkout into Worktrees",
 		description:
-			"New worktrees from `github pr_checkout` and `git worktree add` in bash start as a copy-on-write clone of the current checkout so ignored build artifacts (node_modules, target) carry over; falls back to a plain checkout when the filesystem cannot clone",
+			"New worktrees from `github pr_checkout` and `git worktree add` in bash start as a copy-on-write clone of the current checkout so ignored files carry over: build artifacts (node_modules, target) and also ignored secrets such as .env files and signing keys; falls back to a plain checkout when the filesystem cannot clone",
 	},
 });
 
@@ -524,16 +528,30 @@ export const cfgTaskEnableLsp = register({
 	},
 });
 
-/** Allow interactive instances in the same folder to discover and message each other's agents. */
+/** Allow interactive and RPC instances on this machine to discover and message each other's agents. */
 export const cfgTaskCrossInstance = register({
 	id: "task.crossInstance",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
 		label: "Cross-Instance Agent Messaging",
-		description: "Let other omp instances in this folder read agent outputs and send messages that can wake agents",
+		description: "Let other omp instances on this machine read agent outputs and send messages that can wake agents",
+	},
+});
+
+/** Let subagents message other agents; off, they get no peer roster and `write agent://` sends fail. */
+export const cfgTaskPeerMessaging = register({
+	id: "task.peerMessaging",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Subagent Messaging",
+		description:
+			"Let subagents message peers and the main agent. Off, subagents get no peer roster and can only report through their final result",
 	},
 });
 
@@ -541,15 +559,16 @@ export const cfgTaskMaxRecursionDepth = register({
 	id: "task.maxRecursionDepth",
 	protocolDefault: ["rpc", "acp"],
 	type: "number",
-	default: 2,
+	default: 1,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
 		label: "Max Task Recursion",
-		description: "How many levels deep subagents can spawn their own subagents",
+		description:
+			"Subagent generations allowed, counting from this session: 0 disables subagents entirely, 1 lets this session spawn but not its subagents",
 		options: [
 			{ value: "-1", label: "Unlimited" },
-			{ value: "0", label: "None" },
+			{ value: "0", label: "Disabled" },
 			{ value: "1", label: "Single" },
 			{ value: "2", label: "Double" },
 			{ value: "3", label: "Triple" },
@@ -573,6 +592,37 @@ export const cfgTaskMaxRuntimeMs = register({
 			{ value: "900000", label: "15 minutes" },
 			{ value: "1800000", label: "30 minutes" },
 			{ value: "3600000", label: "1 hour" },
+		],
+	},
+});
+
+export const TASK_PENDING_JOBS = ["handoff", "block"] as const;
+/** What a subagent that finishes with background jobs still running does (`task.pendingJobs`). */
+export type TaskPendingJobs = (typeof TASK_PENDING_JOBS)[number];
+
+export const cfgTaskPendingJobs = register({
+	id: "task.pendingJobs",
+	type: "enum",
+	values: TASK_PENDING_JOBS,
+	default: "handoff",
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Subagent Pending Jobs",
+		description: "What happens when a subagent finishes while background jobs it started are still running",
+		options: [
+			{
+				value: "handoff",
+				label: "Hand Off",
+				description:
+					"Return the result at once; its running bash jobs pass to the parent, which gets their results and a notice naming them. Eval cells, child agents and isolated runs' jobs still hold the subagent until they settle.",
+			},
+			{
+				value: "block",
+				label: "Block",
+				description:
+					"Refuse every turn end while any job runs: the subagent is reminded each time to wait on its jobs or cancel them",
+			},
 		],
 	},
 });
@@ -725,6 +775,32 @@ export const cfgTaskMaxActualEffort = register({
 	validate: validateEffortCeilingSetting("task.maxActualEffort"),
 });
 
+/** Per-model effort ceiling: model-selector substring (case-insensitive) → effort. Config-file only. */
+export const cfgTaskMaxEffortByModel = register({
+	id: "task.maxEffortByModel",
+	type: "record",
+	default: EMPTY_EFFORT_RECORD,
+});
+
+/** {@link cfgTaskMaxEffortByModel} compiled for `matchModelPattern`; entries naming an unknown effort are dropped. */
+const taskMaxEffortByModel = cfgTaskMaxEffortByModel.map(ceilings => compileModelPatterns(ceilings, parseEffort));
+
+/**
+ * Effort ceiling for a task spawn: `task.maxEffort`, lowered on each model by the longest
+ * `task.maxEffortByModel` pattern occurring in its `provider/id`. A plain level when no pattern is set.
+ */
+export function taskEffortCeiling(settings: Settings): ThinkingLevelCeiling {
+	const maxEffort = cfgTaskMaxEffort.get(settings);
+	const patterns = taskMaxEffortByModel.get(settings);
+	if (patterns.length === 0) return maxEffort;
+	return model => {
+		const modelMax = model && matchModelPattern(patterns, `${model.provider}/${model.id}`);
+		return modelMax && THINKING_EFFORTS.indexOf(modelMax) < THINKING_EFFORTS.indexOf(maxEffort)
+			? modelMax
+			: maxEffort;
+	};
+}
+
 export const cfgTaskDisabledAgents = register({
 	id: "task.disabledAgents",
 	protocolDefault: ["rpc", "acp"],
@@ -768,6 +844,30 @@ export const cfgTaskAgentPrewalk = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: {} as Record<string, string>,
+});
+
+/**
+ * Per-agent MCP servers (agent name → `mcp:` value: `"*"`, `"none"`, or server names), replacing the
+ * agent's frontmatter `mcp:` without unpacking it. Agents without an entry keep their frontmatter.
+ */
+export const cfgTaskAgentMcp = register({
+	id: "task.agentMcp",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: {} as Record<string, string | boolean | string[]>,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (!isRecord(raw)) throw new Error("Invalid task.agentMcp: expected a map of agent name to MCP servers.");
+		for (const [agentName, value] of Object.entries(raw)) {
+			const valid =
+				typeof value === "string" ||
+				typeof value === "boolean" ||
+				(Array.isArray(value) && value.every(item => typeof item === "string"));
+			if (!valid) {
+				throw new Error(`Invalid task.agentMcp.${agentName}: expected "*", "none", or a list of MCP server names.`);
+			}
+		}
+	},
 });
 
 export const cfgTaskAgentPrewalkAuto = register({

@@ -162,16 +162,6 @@ function normalizeRepoPath(cwd: string, value: string): string {
 	return toPosix(relative);
 }
 
-async function pathExists(absolute: string): Promise<boolean> {
-	try {
-		await fs.stat(absolute);
-		return true;
-	} catch (err) {
-		if (isEnoent(err)) return false;
-		throw err;
-	}
-}
-
 export async function loadState(cwd: string, flow: string): Promise<RatchetState | undefined> {
 	try {
 		return (await Bun.file(path.join(flowDir(cwd, flow), "_state.json")).json()) as RatchetState;
