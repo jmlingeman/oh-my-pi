@@ -16,7 +16,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme, stopThemeWatcher } from "@oh-my-pi/pi-tui/theme";
+import { initTheme, stopThemeWatcher } from "../src/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { createAssistantMessage } from "./helpers/agent-session-setup";

@@ -33,8 +33,6 @@ import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination
 import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
-import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
-import { TASK_EFFORTS, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
 import type { Effort } from "@oh-my-pi/pi-ai";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
@@ -976,6 +974,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * and lenient argument fallbacks still deliver the field, and honoring it
 	 * would override the agent's configured thinking selector.
 	 */
+	/** Isolation request plus the session's agent block, LSP/IRC switches, and runtime cap, shared by preflight and dispatch. */
+	#sessionRunParams(
+		params: TaskParams,
+	): Pick<StructuredSubagentRequest, "isolation" | "blockedAgent" | "enableLsp" | "enableIrc" | "maxRuntimeMs"> {
+		return {
+			...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
+			blockedAgent: this.#blockedAgent,
+			enableLsp: this.session.enableLsp ?? true,
+			enableIrc: isSessionIrcEnabled(this.session),
+			maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
+		};
+	}
+
 	#effortParams(params: TaskParams): Pick<StructuredSubagentRequest, "effort" | "actualEffort"> {
 		return {
 			...(params.effort !== undefined && cfgTaskEnableEffort.get(this.session.settings)

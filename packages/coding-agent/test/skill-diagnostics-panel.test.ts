@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { TUI } from "@oh-my-pi/pi-tui";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../src/ui/theme/service";
 import type { ResourceAnalysis } from "@oh-my-pi/pi-coding-agent/extensibility/resource-analysis";
 import type {
 	SkillAnalysisCandidate,

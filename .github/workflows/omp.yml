@@ -115,7 +115,7 @@ jobs:
 
    # Every addon target, macOS included: upstream cross-compiles them all on Linux
    # (hermetic darwin and msvc toolchains in the fork's bazel config). One job per
-   # target: all seven on one runner overrun two hours uncached.
+   # target: all six on one runner overrun two hours uncached.
    #
    # Each bazel job keeps a disk cache keyed by the lockfiles: a run on a cached
    # lockfile recompiles only pi_natives and saves nothing. A lockfile change starts
@@ -128,12 +128,11 @@ jobs:
          fail-fast: false
          matrix:
             target:
-               - linux-x64-baseline
-               - linux-x64-modern
+               - linux-x64
                - linux-arm64
-               - win32-x64-baseline
+               - win32-x64
                - win32-arm64
-               - darwin-x64-baseline
+               - darwin-x64
                - darwin-arm64
       runs-on: ubuntu-24.04
       timeout-minutes: 120

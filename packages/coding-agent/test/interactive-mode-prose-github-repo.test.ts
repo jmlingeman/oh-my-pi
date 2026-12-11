@@ -10,7 +10,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as ghCommon from "@oh-my-pi/pi-coding-agent/tools/gh-common";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../src/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 describe("InteractiveMode prose GitHub repo", () => {
